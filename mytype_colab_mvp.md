@@ -79,22 +79,27 @@ torch.manual_seed(SEED)
 
 STYLEGAN_REPO = Path('/content/stylegan2-ada-pytorch')
 NETWORK_PKL = str(BASE_DIR / 'ffhq.pkl')
+NETWORK_URL = 'https://nvlabs-fi-cdn.nvidia.com/stylegan2-ada-pytorch/pretrained/ffhq.pkl'
 
 # 1) Clonar repo una vez
 if not STYLEGAN_REPO.exists():
-    !git clone https://github.com/NVlabs/stylegan2-ada-pytorch.git /content/stylegan2-ada-pytorch
+    !git clone --depth 1 https://github.com/NVlabs/stylegan2-ada-pytorch.git /content/stylegan2-ada-pytorch
+
+# 1.1) Dependencias típicas que faltan en algunos runtimes de Colab
+!pip -q install click requests tqdm pyspng ninja imageio-ffmpeg
 
 # 2) Descargar modelo preentrenado FFHQ a Drive (persistente)
 if not Path(NETWORK_PKL).exists():
-    !wget -q -O "{NETWORK_PKL}" "https://nvlabs-fi-cdn.nvidia.com/stylegan2-ada-pytorch/pretrained/ffhq.pkl"
+    !wget -q -O "{NETWORK_PKL}" "{NETWORK_URL}"
 
 
 def generate_synthetic_faces_stylegan(
     out_dir: Path,
     n_images: int = 120,
     start_seed: int = 0,
+    batch_seeds: int = 20,
 ):
-    """Genera n_images con StyleGAN2-ADA y las mueve a Drive."""
+    """Genera n_images con StyleGAN2-ADA en lotes de seeds y las mueve a Drive."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     temp_out = Path('/content/stylegan_out')
@@ -102,16 +107,46 @@ def generate_synthetic_faces_stylegan(
         shutil.rmtree(temp_out)
     temp_out.mkdir(parents=True, exist_ok=True)
 
-    end_seed = start_seed + n_images - 1
-    cmd = [
-        'python',
-        str(STYLEGAN_REPO / 'generate.py'),
-        '--outdir', str(temp_out),
-        '--trunc', '1',
-        '--seeds', f'{start_seed}-{end_seed}',
-        '--network', NETWORK_PKL
-    ]
-    subprocess.run(cmd, check=True)
+    all_seeds = list(range(start_seed, start_seed + n_images))
+
+    def run_generate(seed_chunk, network):
+        seed_arg = f'{seed_chunk[0]}-{seed_chunk[-1]}' if len(seed_chunk) > 1 else f'{seed_chunk[0]}'
+        cmd = [
+            'python',
+            'generate.py',
+            '--outdir', str(temp_out),
+            '--trunc', '1',
+            '--seeds', seed_arg,
+            '--network', network
+        ]
+        result = subprocess.run(
+            cmd,
+            cwd=str(STYLEGAN_REPO),
+            text=True,
+            capture_output=True
+        )
+        return result
+
+    # 3) Ejecutar por chunks (más estable en Colab que 0-119 de una sola vez)
+    for i in range(0, len(all_seeds), batch_seeds):
+        chunk = all_seeds[i:i + batch_seeds]
+
+        # intento A: .pkl en Drive
+        res = run_generate(chunk, NETWORK_PKL)
+        if res.returncode == 0:
+            continue
+
+        print('⚠️ Falló con NETWORK_PKL local. Reintentando con URL directa...')
+        print(res.stderr[-1500:])  # imprime cola del error para diagnóstico
+
+        # intento B: URL oficial
+        res2 = run_generate(chunk, NETWORK_URL)
+        if res2.returncode != 0:
+            print(res2.stderr[-1500:])
+            raise RuntimeError(
+                f'Error en StyleGAN2-ADA para seeds {chunk[0]}-{chunk[-1]}. '
+                'Revisa el traceback mostrado arriba.'
+            )
 
     saved_paths = []
     for src in sorted(temp_out.glob('seed*.png')):
@@ -125,7 +160,7 @@ def generate_synthetic_faces_stylegan(
 
 
 # Ejecuta generación con StyleGAN2-ADA
-raw_paths = generate_synthetic_faces_stylegan(IMG_RAW_DIR, n_images=120, start_seed=0)
+raw_paths = generate_synthetic_faces_stylegan(IMG_RAW_DIR, n_images=120, start_seed=0, batch_seeds=20)
 print(f'Imágenes generadas: {len(raw_paths)}')
 print('Ejemplo:', raw_paths[:3])
 ```
